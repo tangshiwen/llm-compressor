@@ -55,9 +55,24 @@ _cohere2_moe_mappings = [
     ),
 ]
 
+# MiMoV2 is sequential (attention -> residual -> post_attention_layernorm -> MoE), but
+# a single `post_attention_layernorm` in a MoE layer feeds hundreds of consumers
+# (`n_routed_experts * 2` expert linears + the router). We fold both
+# `input_layernorm` and `post_attention_layernorm` per-layer inside
+# `llmcompressor.modeling.moe.mimo_v2.prepare_mimo_v2_for_spinquant`; only the
+# final `model.norm -> lm_head` fusion is left to the modifier (must happen
+# after `untie_word_embeddings`).
+_mimo_v2_mappings = [
+    NormMapping(
+        norm="model.norm",
+        linears=["lm_head"],
+    ),
+]
+
 NORM_MAPPING_REGISTRY: dict[str, list[NormMapping]] = {
     "LlamaForCausalLM": _default_mappings,
     "Cohere2MoeForCausalLM": _cohere2_moe_mappings,
+    "MiMoV2ForCausalLM": _mimo_v2_mappings,
 }
 
 

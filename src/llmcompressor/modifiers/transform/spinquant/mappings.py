@@ -78,9 +78,37 @@ _cohere2_moe_mappings = SpinQuantMapping(
 )
 
 
+# MiMoV2 (Xiaomi MiMo v2.5 Pro / Flash): sequential decoder block with
+#   * fused QKV projection: a single `self_attn.qkv_proj` of shape
+#     `[q_size + k_size + v_size, hidden]`, whose output dim in the Pro
+#     checkpoint is stored in TP8-interleaved layout
+#     `[q0,k0,v0, q1,k1,v1, ..., q7,k7,v7]`;
+#   * MoE MLP `MiMoV2MoE` with `experts = nn.ModuleList[MiMoV2MLP]` (already
+#     per-expert `nn.Linear`, no batched-3D weights) and a router `mlp.gate` of
+#     type `MiMoV2MoEGate` that stores its projection as a raw `nn.Parameter`.
+#
+# ONLY R1 IS SUPPORTED.
+_mimo_v2_mappings = SpinQuantMapping(
+    embedding="re:.*embed_tokens$",
+    attn="re:.*self_attn$",
+    attn_q=r"re:.*self_attn\.qkv_proj$",
+    attn_k=r"re:.*self_attn\.qkv_proj$",
+    attn_v=r"re:.*self_attn\.qkv_proj$",
+    attn_o=r"re:.*self_attn\.o_proj$",
+    mlp_in=[
+        "re:.*gate_proj$",
+        "re:.*up_proj$",
+        r"re:.*mlp\.gate\.linear$",
+    ],
+    mlp_out=["re:.*down_proj$"],
+    lm_head="lm_head",
+)
+
+
 SPINQUANT_MAPPING_REGISTRY: dict[str, SpinQuantMapping] = {
     "LlamaForCausalLM": _default_mappings,
     "Cohere2MoeForCausalLM": _cohere2_moe_mappings,
+    "MiMoV2ForCausalLM": _mimo_v2_mappings,
 }
 
 
