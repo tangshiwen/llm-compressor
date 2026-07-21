@@ -1,7 +1,6 @@
 """
-Standalone probe for measuring activation-output KL divergence and cosine
-similarity between the FP baseline and the fully-quantized (W+A) deployment
-path of a model.
+Standalone probe for measuring per-Linear activation statistics comparing the
+FP baseline and the fully-quantized (W+A) deployment path of a model.
 
 Why a probe (not a modifier)? Compression is destructive and progressive:
 by the time the calibration pipeline reaches subgraph K, subgraphs 0..K-1
@@ -13,33 +12,57 @@ point ``QuantizationMixin.end_calibration`` has enabled W+A fake-quant on
 forward).
 
 Metrics reported per targeted Linear:
-- ``activation_kl`` / ``activation_kl_reverse`` / ``activation_kl_symmetric``:
-  per-tensor KL between FP and quant output distributions, estimated via a
-  TensorRT-style shared, symmetric ``[-R, R]`` histogram.
-- ``cosine_sim_mean`` / ``cosine_sim_min``: token-wise cosine similarity
-  between paired FP and quant outputs. Cosine is more stable than KL when
-  a bin's population is near zero (KL blows up on zero-support bins).
+
+- ``cosine_sim_mean`` / ``cosine_sim_min`` / ``cosine_sim_p1``: token-wise
+  cosine similarity between paired FP and quant outputs. Direction-only,
+  scale-invariant — the sensitive detector of "quantization slightly
+  rotated every token".
 - ``activation_mse`` / ``activation_nmse``: paired L2 error and normalized
   MSE (``MSE / mean(fp^2)``) between FP and quant outputs, computed from
   the same deterministic first-N buffer that powers cosine. NMSE is the
-  cross-layer-comparable form.
+  cross-layer-comparable, primary damage indicator.
 - ``activation_kurtosis_max`` / ``_mean`` / ``_median`` / ``_p95``:
   excess (Fisher) kurtosis of the **FP** activation, computed per output
   channel via streaming raw moments and reduced across channels. Only the
   FP-side kurtosis is reported: this metric drives *pre-quant* decisions
   (whether to enable rotation / SmoothQuant), so measuring it post-quant
-  would be circular. ``_max`` is the worst-channel value — the signal that
-  matches how per-channel/per-token quantizers assign scales, and the one
-  that should gate rotation. ``_p95`` is the recommended input to global
-  triggers ("fraction of layers whose worst channels exceed threshold X").
-- If ``per_channel=True``: per-channel KL over each output channel, plus
-  the ``top_k_channels`` list of worst channels by KL, plus the full
-  ``activation_kurtosis_per_channel`` array.
+  would be circular. ``_max`` is the worst-channel value; ``_p95`` is the
+  robust cross-layer signal that reflects *how widespread* the heavy-
+  tailedness is.
+- ``channel_scale_kurtosis``: excess kurtosis of the *channel-scale*
+  distribution (i.e. kurtosis of the [C] vector of per-channel absmax).
+  Heavy-tailed channel-scale distributions imply outlier magnitude is
+  concentrated in a small number of channels — the precondition for
+  rotation (SpinQuant / QuaRot) and SmoothQuant benefit.
+- ``activation_mu_mean`` / ``_median`` / ``_p95`` / ``_max``: per-token
+  QuIP-style incoherence ``mu(x_t) = max_c|x[t,c]| * sqrt(C) / ||x_t||_2``,
+  aggregated across tokens. Computed on the Linear's **output** activation.
+  Direct, causally-exact predictor of Hadamard-rotation payoff: an
+  isotropic vector has mu ≈ sqrt(log C) (~3 for C=6144), a single-channel
+  outlier has mu = sqrt(C) (~78), and Hadamard is designed to collapse mu
+  back to O(sqrt(log C)). Prefer this over channel-wise kurtosis when
+  deciding R1 / R2 / R4 enablement.
+- ``activation_mu_*_input`` (only when ``hook_inputs=True``): same mu
+  statistics but on the Linear's **input** activation. This is what
+  actually gets fake-quantized in W8A8 (dynamic per-token INT8), so
+  input-side mu is the quantitatively correct predictor of activation
+  quantization damage. It also exposes rotation / smoothing effects that
+  are invisible on the output side: R1 shows up as low mu on
+  qkv/gate/up **inputs** (LN output), R4 as low mu on down_proj
+  **input** (SwiGLU product), SmoothQuant as low mu on qkv/gate/up
+  **inputs**. ``activation_mu_ref_iso_input`` uses the Linear's *input*
+  dimension (not output), so cross-layer normalisation still works when
+  in/out shapes differ (e.g. down_proj: in=16384, out=6144).
+- If ``per_channel=True``: also dumps the full
+  ``activation_kurtosis_per_channel`` array so you can locate exactly
+  which channel indices are the outlier features (index-consistency
+  across layers is the classic outlier-feature signature).
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
@@ -49,45 +72,55 @@ import torch
 from compressed_tensors.utils import match_named_modules
 from loguru import logger
 
-from ._plots import plot_diagnostics
+from ._plots import downsample_maxabs_2d, plot_diagnostics
 from ._sinks import MetricSink
 
-__all__ = ["ActivationKLProbe"]
+__all__ = ["ActivationProbe"]
 
 
-class ActivationKLProbe:
+class ActivationProbe:
     """
-    Histogram-based KL + paired cosine probe over the output of every targeted
-    ``torch.nn.Linear``.
+    Paired FP-vs-quant activation diagnostics over every targeted
+    ``torch.nn.Linear`` output.
 
     :param targets: name/class patterns to match (default ``("Linear",)``).
     :param ignore: name patterns to skip.
-    :param num_bins: per-tensor histogram bin count.
-    :param max_tokens: cap on tokens used for the per-tensor histogram (per
-        module, per phase).
-    :param per_channel: if True, additionally maintain per-channel histograms
-        and report top-K worst channels per module.
-    :param per_channel_num_bins: bin count for per-channel histograms
-        (typically smaller than ``num_bins`` for memory).
-    :param top_k_channels: number of worst channels to report per module.
+    :param max_tokens: cap on FP tokens used for streaming per-channel
+        kurtosis moments (per module).
+    :param per_channel: if True, dumps the full per-channel kurtosis array
+        alongside the reduced scalars, so you can identify individual
+        outlier-feature channel indices. Off by default because these
+        arrays can be large (C floats per targeted Linear).
     :param cosine_max_tokens: number of paired tokens stored (fp16) per
-        module for cosine similarity. Uses deterministic first-N ordering
-        so FP and quant passes align even without shared RNG state.
+        module for cosine similarity + NMSE. Uses deterministic first-N
+        ordering so FP and quant passes align even without shared RNG
+        state.
+    :param hook_inputs: also capture per-token incoherence mu on the
+        Linear's *input* activation via a forward-pre-hook. This is
+        strictly recommended: input-side mu is what predicts activation
+        quantization damage (W8A8 quantizes Linear inputs, not outputs),
+        and it exposes rotation / smoothing effects that are invisible
+        on outputs due to mathematical invariance of those transforms.
+        Cost is negligible (one ``amax`` + one ``norm`` per batch per
+        module). Default ``True``.
     :param wandb_run: an already-``wandb.init``'d run object; if provided,
         results are logged there.
-    :param plot: emit bar-chart PNGs alongside JSON when ``dump()`` is called.
-        Reads a sibling ``weight_metrics.json`` in the same directory (if
-        present) so the combined figure also includes weight kurtosis/MSE.
-        Silently skipped if matplotlib is unavailable.
-    :param sequential_targets: layer class names / regex patterns that define
-        the per-subgraph unit for sequential execution. When ``None``, targets
-        are auto-inferred from the model's ``_no_split_modules`` (matches the
-        default used by ``oneshot`` / ``SequentialPipeline``). Set this to
-        e.g. ``["LlamaDecoderLayer"]`` or ``["MiMoV2DecoderLayer"]`` only
-        when the model doesn't advertise ``_no_split_modules``.
-    :param sequential_offload_device: where activations between subgraphs are
-        parked between fetches. ``"cpu"`` is the memory-safe default; set to
-        the onload device (or ``None``) if activations fit comfortably.
+    :param plot: emit bar-chart PNGs alongside JSON when ``dump()`` is
+        called. Reads a sibling ``weight_metrics.json`` in the same
+        directory (if present) so the combined figure also includes
+        weight kurtosis/MSE. Silently skipped if matplotlib is
+        unavailable.
+    :param sequential_targets: layer class names / regex patterns that
+        define the per-subgraph unit for sequential execution. When
+        ``None``, targets are auto-inferred from the model's
+        ``_no_split_modules`` (matches the default used by ``oneshot`` /
+        ``SequentialPipeline``). Set this to e.g.
+        ``["LlamaDecoderLayer"]`` or ``["MiMoV2DecoderLayer"]`` only when
+        the model doesn't advertise ``_no_split_modules``.
+    :param sequential_offload_device: where activations between subgraphs
+        are parked between fetches. ``"cpu"`` is the memory-safe default;
+        set to the onload device (or ``None``) if activations fit
+        comfortably.
     :param sequential_ignore: regex patterns for functions/methods the fx
         tracer should skip during ``trace_subgraphs``. Same semantics as
         ``DatasetArguments.tracing_ignore``.
@@ -97,12 +130,10 @@ class ActivationKLProbe:
         self,
         targets: str | Iterable[str] = ("Linear",),
         ignore: Iterable[str] | None = None,
-        num_bins: int = 2048,
         max_tokens: int = 8192,
         per_channel: bool = False,
-        per_channel_num_bins: int = 128,
-        top_k_channels: int = 10,
         cosine_max_tokens: int = 512,
+        hook_inputs: bool = True,
         wandb_run: Any = None,
         plot: bool = True,
         sequential_targets: str | Iterable[str] | None = None,
@@ -113,12 +144,10 @@ class ActivationKLProbe:
             [targets] if isinstance(targets, str) else list(targets)
         )
         self.ignore: list[str] = list(ignore) if ignore else []
-        self.num_bins = num_bins
         self.max_tokens = max_tokens
         self.per_channel = per_channel
-        self.per_channel_num_bins = per_channel_num_bins
-        self.top_k_channels = top_k_channels
         self.cosine_max_tokens = cosine_max_tokens
+        self.hook_inputs = hook_inputs
         self.plot = plot
 
         # sequential-execution knobs; see class docstring for semantics.
@@ -137,19 +166,6 @@ class ActivationKLProbe:
             list(sequential_ignore) if sequential_ignore else []
         )
 
-        # per-tensor histograms
-        self._hist_fp: dict[str, torch.Tensor] = {}
-        self._hist_q: dict[str, torch.Tensor] = {}
-        self._hist_range: dict[str, float] = {}
-        # per-tensor token counters
-        self._t_fp: dict[str, int] = defaultdict(int)
-        self._t_q: dict[str, int] = defaultdict(int)
-
-        # per-channel histograms (only allocated if per_channel)
-        self._ch_hist_fp: dict[str, torch.Tensor] = {}  # [C, B_ch]
-        self._ch_hist_q: dict[str, torch.Tensor] = {}
-        self._ch_range: dict[str, torch.Tensor] = {}  # [C]
-
         # paired cosine buffers (deterministic first-N tokens)
         self._cos_fp: dict[str, torch.Tensor] = {}  # [<=T, C] fp16
         self._cos_q: dict[str, torch.Tensor] = {}
@@ -164,6 +180,35 @@ class ActivationKLProbe:
         self._k_sum2: dict[str, torch.Tensor] = {}  # [C]
         self._k_sum3: dict[str, torch.Tensor] = {}  # [C]
         self._k_sum4: dict[str, torch.Tensor] = {}  # [C]
+
+        # per-channel running absmax (FP phase only). Feeds
+        # ``channel_scale_kurtosis`` — a rotation / SmoothQuant benefit
+        # predictor based on heavy-tailedness of the channel-scale
+        # distribution.
+        self._ch_absmax_fp: dict[str, torch.Tensor] = {}  # [C], float32
+
+        # per-token QuIP incoherence mu (FP phase only). Stored as a list
+        # of small CPU float32 tensors that are concatenated at compute
+        # time — one scalar per token so memory is O(max_tokens) per
+        # module. Distinct from ``activation_kurtosis`` which reduces on
+        # the *token* axis: mu reduces on the *channel* axis and is the
+        # metric that actually predicts Hadamard-rotation benefit.
+        self._mu_n: dict[str, int] = defaultdict(int)
+        self._mu_vals: dict[str, list[torch.Tensor]] = defaultdict(list)
+
+        # Parallel mu accumulators for the Linear *input* side, populated
+        # only when ``hook_inputs=True``. Input mu is what actually
+        # predicts activation quant damage (W8A8 fake-quants Linear
+        # inputs, not outputs), and is the only place where rotation /
+        # smoothing effects are visible on non-residual-writing Linears
+        # (qkv/gate/up outputs are invariant under R1; R4 leaves down
+        # output invariant; SmoothQuant leaves all Linear outputs
+        # invariant). ``_c_in[name]`` tracks the input dim so
+        # ``mu_ref_iso_input = sqrt(log C_in)`` is normalised against the
+        # correct C (differs from output for e.g. down_proj).
+        self._mu_n_in: dict[str, int] = defaultdict(int)
+        self._mu_vals_in: dict[str, list[torch.Tensor]] = defaultdict(list)
+        self._c_in: dict[str, int] = {}
 
         self._results: dict[str, dict[str, Any]] = {}
 
@@ -186,29 +231,21 @@ class ActivationKLProbe:
         num_batches: int | None = None,
     ) -> None:
         """Capture W+A quantized outputs. Call **after** ``oneshot`` returns."""
-        if not self._hist_fp:
+        if not self._cos_fp:
             logger.warning(
-                "ActivationKLProbe.record_quant called before record_fp; "
-                "KL / cosine will not be computable."
+                "ActivationProbe.record_quant called before record_fp; "
+                "cosine / NMSE will not be computable."
             )
         self._record(model, dataloader, num_batches, phase="q")
 
     def compute(self) -> dict[str, dict[str, Any]]:
         """Materialize per-module metrics and return the results dict."""
         results: dict[str, dict[str, Any]] = {}
-        for name, hf in self._hist_fp.items():
-            row: dict[str, Any] = {
-                "fp_tokens": float(self._t_fp[name]),
-                "q_tokens": float(self._t_q[name]),
-                "hist_range": float(self._hist_range.get(name, 0.0)),
-            }
-            hq = self._hist_q.get(name)
-            if hq is not None and hf.sum() > 0 and hq.sum() > 0:
-                row["activation_kl"] = _hist_kl(hf, hq)
-                row["activation_kl_reverse"] = _hist_kl(hq, hf)
-                row["activation_kl_symmetric"] = 0.5 * (
-                    row["activation_kl"] + row["activation_kl_reverse"]
-                )
+        # Canonical layer set: everything that saw an FP forward pass.
+        # ``_ch_absmax_fp`` is populated unconditionally on the FP hook,
+        # so its key set is the authoritative "what layers we saw".
+        for name in self._ch_absmax_fp.keys():
+            row: dict[str, Any] = {}
 
             # paired token-wise metrics (cosine + MSE / NMSE) from the
             # deterministic first-N buffers.
@@ -224,28 +261,6 @@ class ActivationKLProbe:
                 row["cosine_paired_tokens"] = float(paired["n"])
                 row["activation_mse"] = paired["mse"]
                 row["activation_nmse"] = paired["nmse"]
-
-            # per-channel
-            if self.per_channel and name in self._ch_hist_fp:
-                per_ch = _per_channel_kl(
-                    self._ch_hist_fp[name], self._ch_hist_q.get(name)
-                )
-                if per_ch is not None:
-                    kl_arr = per_ch  # [C] tensor
-                    row["per_channel_kl_mean"] = float(kl_arr.mean().item())
-                    row["per_channel_kl_max"] = float(kl_arr.max().item())
-                    row["per_channel_kl_median"] = float(kl_arr.median().item())
-                    # top-K channels
-                    k = min(self.top_k_channels, int(kl_arr.numel()))
-                    top_vals, top_idx = torch.topk(kl_arr, k, largest=True)
-                    row["top_k_channels"] = [
-                        {
-                            "channel": int(top_idx[i].item()),
-                            "kl": float(top_vals[i].item()),
-                        }
-                        for i in range(k)
-                    ]
-                    row["per_channel_kl"] = kl_arr.tolist()
 
             # activation kurtosis (FP-only, per-channel)
             if name in self._k_sum and self._k_n[name] > 3:
@@ -270,6 +285,75 @@ class ActivationKLProbe:
                     if self.per_channel:
                         row["activation_kurtosis_per_channel"] = kurt_ch.tolist()
 
+            # cross-channel kurtosis on the per-channel absmax vector —
+            # rotation / SmoothQuant benefit predictor. High values mean
+            # the channel-scale distribution has a heavy top-K tail,
+            # which is exactly what these interventions redistribute.
+            ch_max = self._ch_absmax_fp[name]
+            if ch_max.numel() > 3:
+                s = ch_max.to(torch.float64)
+                s = s - s.mean()
+                v = s.pow(2).mean()
+                if float(v.item()) > 1e-12:
+                    row["channel_scale_kurtosis"] = float(
+                        (s.pow(4).mean() / v.pow(2) - 3.0).item()
+                    )
+
+            # per-token QuIP incoherence mu — direct Hadamard-rotation
+            # benefit predictor. Reference points:
+            #   isotropic Gaussian : mu ~ sqrt(log C)   (~2.9 for C=6144)
+            #   one-hot            : mu = sqrt(C)       (~78 for C=6144)
+            # ``activation_mu_ref_iso`` is provided for cross-layer
+            # normalisation (C differs across projections, e.g. qkv vs
+            # down_proj input).
+            mu_chunks = self._mu_vals.get(name)
+            if mu_chunks:
+                mu_all = torch.cat(mu_chunks)
+                if mu_all.numel() > 0:
+                    row["activation_mu_mean"] = float(mu_all.mean().item())
+                    row["activation_mu_median"] = float(mu_all.median().item())
+                    row["activation_mu_max"] = float(mu_all.max().item())
+                    if mu_all.numel() >= 20:
+                        row["activation_mu_p95"] = float(
+                            torch.quantile(mu_all, 0.95).item()
+                        )
+                    else:
+                        row["activation_mu_p95"] = float(mu_all.max().item())
+                    row["activation_mu_tokens"] = float(mu_all.numel())
+                    # sqrt(log C) reference for the module's own C
+                    # (recorded on the absmax accumulator, which sees the
+                    # same output channel count).
+                    row["activation_mu_ref_iso"] = float(
+                        math.sqrt(math.log(max(2, ch_max.numel())))
+                    )
+
+            # Input-side mu (parallel to output-side). Kept under
+            # ``_input`` suffixed keys so backward-compat consumers that
+            # read the plain ``activation_mu_*`` keys continue to see
+            # output values. ``mu_ref_iso_input`` uses the input dim
+            # recorded in ``_c_in[name]``, which for asymmetric
+            # projections (down_proj: in=intermediate, out=hidden) is
+            # meaningfully different from the output-side ref.
+            mu_chunks_in = self._mu_vals_in.get(name)
+            if mu_chunks_in:
+                mu_all_in = torch.cat(mu_chunks_in)
+                if mu_all_in.numel() > 0:
+                    row["activation_mu_mean_input"] = float(mu_all_in.mean().item())
+                    row["activation_mu_median_input"] = float(mu_all_in.median().item())
+                    row["activation_mu_max_input"] = float(mu_all_in.max().item())
+                    if mu_all_in.numel() >= 20:
+                        row["activation_mu_p95_input"] = float(
+                            torch.quantile(mu_all_in, 0.95).item()
+                        )
+                    else:
+                        row["activation_mu_p95_input"] = float(mu_all_in.max().item())
+                    row["activation_mu_tokens_input"] = float(mu_all_in.numel())
+                    c_in = self._c_in.get(name, 0)
+                    if c_in > 1:
+                        row["activation_mu_ref_iso_input"] = float(
+                            math.sqrt(math.log(c_in))
+                        )
+
             results[name] = row
         self._results = results
         return results
@@ -283,15 +367,51 @@ class ActivationKLProbe:
             os.makedirs(parent, exist_ok=True)
         with open(path, "w") as f:
             json.dump(results, f, indent=2, sort_keys=True)
-        logger.info(f"ActivationKLProbe: wrote {len(results)} rows -> {path}")
+        logger.info(f"ActivationProbe: wrote {len(results)} rows -> {path}")
 
         self._sink.push(results)
         self._sink.close()
 
+        # Persist a downsampled FP activation buffer per Linear (sidecar
+        # ``activation_tensors.pt``). Feeds the 3D activation-surface plot.
+        # Uses ``_cos_fp`` (already fp16, up to ``cosine_max_tokens`` rows
+        # of the FP-side output), trimmed to the actually-filled range and
+        # channel-downsampled with max-abs pooling.
+        activation_tensors_path: str | None = None
+        if self._cos_fp:
+            snapshots: dict[str, torch.Tensor] = {}
+            for name, buf in self._cos_fp.items():
+                n_filled = min(self._cos_fp_n.get(name, 0), buf.shape[0])
+                if n_filled <= 0:
+                    continue
+                # Trim to filled tokens; downsample channels only (keep
+                # token axis intact so users can see per-token outlier
+                # spikes, which is where "massive activations" appear).
+                trimmed = buf[:n_filled].to(torch.float32)
+                snapshots[name] = (
+                    downsample_maxabs_2d(trimmed, max_h=n_filled, max_w=128)
+                    .to(torch.float16)
+                    .contiguous()
+                )
+            if snapshots:
+                activation_tensors_path = os.path.join(
+                    parent or ".", "activation_tensors.pt"
+                )
+                torch.save(snapshots, activation_tensors_path)
+                logger.info(
+                    f"ActivationProbe: wrote {len(snapshots)} tensor snapshots "
+                    f"-> {activation_tensors_path}"
+                )
+
         if self.plot:
-            # Emit PNGs into <parent>/plots/. Look for a sibling
-            # weight_metrics.json so the combined figure also carries weight
-            # kurtosis / MSE.
+            # Emit PNGs into <parent>/plots/. Look for sibling sidecar
+            # files so the combined figure carries weight metrics and the
+            # top-layer 3D value surfaces get drawn.
+            weight_tensors_path = (
+                os.path.join(parent, "weight_tensors.pt")
+                if parent
+                else "weight_tensors.pt"
+            )
             plot_diagnostics(
                 out_dir=os.path.join(parent, "plots") if parent else "plots",
                 activation_metrics=results,
@@ -300,6 +420,8 @@ class ActivationKLProbe:
                     if parent
                     else "weight_metrics.json"
                 ),
+                companion_weight_tensors=weight_tensors_path,
+                companion_activation_tensors=activation_tensors_path,
             )
         return results
 
@@ -311,7 +433,7 @@ class ActivationKLProbe:
                 selected[m] = name
         if not selected:
             logger.warning(
-                "ActivationKLProbe: no Linear modules matched "
+                "ActivationProbe: no Linear modules matched "
                 f"targets={self.targets} ignore={self.ignore}"
             )
         return selected
@@ -327,6 +449,10 @@ class ActivationKLProbe:
         handles = []
         for m, name in modules.items():
             handles.append(m.register_forward_hook(self._make_hook(name, phase)))
+            if self.hook_inputs:
+                handles.append(
+                    m.register_forward_pre_hook(self._make_pre_hook(name, phase))
+                )
 
         was_training = model.training
         model.eval()
@@ -383,7 +509,7 @@ class ActivationKLProbe:
                 break
             if not isinstance(batch, Mapping):
                 raise TypeError(
-                    "ActivationKLProbe sequential mode requires dict-like "
+                    "ActivationProbe sequential mode requires dict-like "
                     f"batches (got {type(batch).__name__}). Wrap your "
                     "dataloader with a collate_fn that yields a dict."
                 )
@@ -426,7 +552,7 @@ class ActivationKLProbe:
         num_subgraphs = len(subgraphs)
         if num_subgraphs == 0:
             logger.warning(
-                "ActivationKLProbe: trace_subgraphs produced 0 subgraphs for "
+                "ActivationProbe: trace_subgraphs produced 0 subgraphs for "
                 f"targets={sequential_targets}. Falling back to plain forward."
             )
             with torch.no_grad():
@@ -465,75 +591,33 @@ class ActivationKLProbe:
                 return
             x = output.detach()
             flat = x.reshape(-1, x.shape[-1])  # [T, C]
-            self._acc_tensor_hist(name, flat, phase)
-            if self.per_channel:
-                self._acc_channel_hist(name, flat, phase)
             self._capture_cosine(name, flat, phase)
             self._acc_kurtosis(name, flat, phase)
+            self._acc_channel_absmax(name, flat, phase)
+            self._acc_mu(name, flat, phase)
 
         return hook
 
-    # -- per-tensor histogram (random subsample for i.i.d. estimate) ----
-    def _acc_tensor_hist(self, name: str, flat: torch.Tensor, phase: str):
-        counter = self._t_fp if phase == "fp" else self._t_q
-        if counter[name] >= self.max_tokens:
-            return
+    def _make_pre_hook(self, name: str, phase: str):
+        """Forward-pre-hook: captures per-token mu on the Linear *input*.
 
-        remaining = self.max_tokens - counter[name]
-        rows = flat
-        if rows.shape[0] > remaining:
-            idx = torch.randperm(rows.shape[0], device=rows.device)[:remaining]
-            rows = rows[idx]
+        Only computes mu (no kurtosis / cosine / channel absmax) — those
+        are output-side by design (kurtosis is a distributional shape
+        indicator on module output, and paired cosine / NMSE compare
+        FP vs quant outputs). Input mu is the extra signal that
+        specifically enables seeing rotation / smoothing effects.
+        """
 
-        vals = rows.flatten().to(torch.float32).cpu()
-        if vals.numel() == 0:
-            return
+        def hook(_module, args):
+            if not args:
+                return
+            x = args[0]
+            if not torch.is_tensor(x) or not torch.is_floating_point(x):
+                return
+            flat = x.detach().reshape(-1, x.shape[-1])  # [T, C_in]
+            self._acc_mu_input(name, flat, phase)
 
-        if phase == "fp" and name not in self._hist_range:
-            r = float(vals.abs().max().item() * 1.05 + 1e-6)
-            self._hist_range[name] = r
-            self._hist_fp[name] = torch.zeros(self.num_bins, dtype=torch.float64)
-            self._hist_q[name] = torch.zeros(self.num_bins, dtype=torch.float64)
-
-        r = self._hist_range.get(name)
-        if r is None:
-            return
-        h = torch.histc(vals.clamp(-r, r), bins=self.num_bins, min=-r, max=r)
-        target = self._hist_fp if phase == "fp" else self._hist_q
-        target[name] += h.to(torch.float64)
-        counter[name] += rows.shape[0]
-
-    # -- per-channel histogram --------------------------------------------
-    def _acc_channel_hist(self, name: str, flat: torch.Tensor, phase: str):
-        # flat: [T, C]
-        C = int(flat.shape[-1])
-        B = self.per_channel_num_bins
-
-        # allocate + set per-channel range on first FP batch
-        if phase == "fp" and name not in self._ch_range:
-            # per-channel absmax over rows in this batch (with 10% margin)
-            r = (flat.abs().amax(dim=0).to(torch.float32).cpu() * 1.10) + 1e-6
-            self._ch_range[name] = r  # [C]
-            self._ch_hist_fp[name] = torch.zeros(C, B, dtype=torch.float32)
-            self._ch_hist_q[name] = torch.zeros(C, B, dtype=torch.float32)
-
-        r = self._ch_range.get(name)
-        if r is None:
-            return
-
-        rows = flat.to(torch.float32).cpu()  # [T, C]
-        # normalize each column into [0, B-1] then use one-hot scatter accumulation
-        # bin = clamp(round((x + r_c) / (2 r_c) * B), 0, B-1)
-        denom = (2.0 * r).clamp_min(1e-12)  # [C]
-        norm = ((rows + r) / denom).clamp(0.0, 1.0) * (B - 1)
-        bins = norm.round().to(torch.long)  # [T, C]
-
-        # scatter-add per column: for each column c, count occurrences of each bin
-        # cheapest: use torch.zeros(C, B) and scatter_add on dim=1
-        target = self._ch_hist_fp if phase == "fp" else self._ch_hist_q
-        # accumulate: for each row, +1 to (c, bins[t, c])
-        ones = torch.ones_like(bins, dtype=torch.float32)
-        target[name].scatter_add_(dim=1, index=bins.T, src=ones.T)
+        return hook
 
     # -- deterministic paired cosine buffer -------------------------------
     def _capture_cosine(self, name: str, flat: torch.Tensor, phase: str):
@@ -559,11 +643,8 @@ class ActivationKLProbe:
 
         Only the FP baseline is accumulated: this metric feeds pre-quant
         decisions (rotation / SmoothQuant), so a Q-side copy would be
-        circular. Reuses ``max_tokens`` as the token-count cap for
-        consistency with ``_acc_tensor_hist``. Sampling is deterministic
-        first-N (unlike ``_acc_tensor_hist``'s random subsample); an
-        unbiased subsample is fine for moment estimation and the head
-        ordering avoids re-materializing indices on every batch.
+        circular. Sampling is deterministic first-N; an unbiased
+        subsample is fine for moment estimation.
         """
         if phase != "fp":
             return
@@ -590,35 +671,104 @@ class ActivationKLProbe:
         self._k_sum4[name] += x2.pow(2).sum(dim=0)
         self._k_n[name] += int(x.shape[0])
 
+    # -- per-channel running absmax (FP phase only) ------------------------
+    def _acc_channel_absmax(self, name: str, flat: torch.Tensor, phase: str):
+        """
+        Running max of |x| per output channel. Feeds
+        ``channel_scale_kurtosis`` — a rotation / SmoothQuant benefit
+        predictor.
+
+        FP-only: rotation is a pre-quant transform, so the channel-scale
+        distribution is defined on the FP-side. Cheap (one ``amax`` per
+        batch).
+        """
+        if phase != "fp":
+            return
+        batch_absmax = flat.abs().amax(dim=0).to(torch.float32).cpu()  # [C]
+        prev = self._ch_absmax_fp.get(name)
+        if prev is None:
+            self._ch_absmax_fp[name] = batch_absmax
+        else:
+            self._ch_absmax_fp[name] = torch.maximum(prev, batch_absmax)
+
+    # -- per-token QuIP incoherence mu (FP phase only) ---------------------
+    def _acc_mu(self, name: str, flat: torch.Tensor, phase: str):
+        """
+        Per-token incoherence
+
+            mu(x_t) = max_c |x[t,c]| * sqrt(C) / ||x_t||_2
+
+        collected as a stream of scalars (one per token). This is the
+        direct predictor of Hadamard-rotation payoff: an isotropic
+        vector has mu ~ sqrt(log C); a one-hot has mu = sqrt(C). Random
+        Hadamard rotation forces mu to O(sqrt(log C)) w.h.p., so a
+        layer with high pre-rotation mu is one where R1 / R2 / R4
+        actually redistributes outlier mass instead of just re-hashing
+        near-isotropic activations.
+
+        FP-only: this metric drives a pre-quant decision (whether to
+        enable rotation), so measuring it post-quant would be circular.
+        Sampling is deterministic first-N to stay comparable across
+        runs.
+        """
+        if phase != "fp":
+            return
+        if self._mu_n[name] >= self.max_tokens:
+            return
+
+        remaining = self.max_tokens - self._mu_n[name]
+        rows = flat[:remaining] if flat.shape[0] > remaining else flat
+        if rows.numel() == 0 or rows.shape[-1] < 2:
+            return
+
+        x = rows.to(torch.float32)
+        C = int(x.shape[-1])
+        absmax = x.abs().amax(dim=-1)  # [T]
+        l2 = x.norm(dim=-1).clamp_min(1e-8)  # [T]
+        mu = absmax * math.sqrt(C) / l2  # [T]
+        # Tokens with all-zero activations (e.g. padding after a zeroed
+        # LayerNorm) yield l2 ≈ eps and can spike mu artificially. Drop
+        # them rather than clamping: they carry no rotation signal.
+        keep = absmax > 1e-6
+        if keep.any():
+            mu = mu[keep]
+            self._mu_vals[name].append(mu.detach().cpu())
+            self._mu_n[name] += int(mu.numel())
+
+    # -- per-token QuIP incoherence mu on Linear *input* (FP phase only) --
+    def _acc_mu_input(self, name: str, flat: torch.Tensor, phase: str):
+        """Same as ``_acc_mu`` but on the Linear's input tensor.
+
+        Populated by the forward-pre-hook when ``hook_inputs=True``.
+        Records the input channel count in ``_c_in[name]`` so that
+        ``compute()`` can build ``mu_ref_iso_input = sqrt(log C_in)``
+        against the correct dimension (which for e.g. ``down_proj`` is
+        the intermediate size ``16384``, not the residual width).
+        """
+        if phase != "fp":
+            return
+        if self._mu_n_in[name] >= self.max_tokens:
+            return
+
+        remaining = self.max_tokens - self._mu_n_in[name]
+        rows = flat[:remaining] if flat.shape[0] > remaining else flat
+        if rows.numel() == 0 or rows.shape[-1] < 2:
+            return
+
+        x = rows.to(torch.float32)
+        C = int(x.shape[-1])
+        self._c_in.setdefault(name, C)
+        absmax = x.abs().amax(dim=-1)
+        l2 = x.norm(dim=-1).clamp_min(1e-8)
+        mu = absmax * math.sqrt(C) / l2
+        keep = absmax > 1e-6
+        if keep.any():
+            mu = mu[keep]
+            self._mu_vals_in[name].append(mu.detach().cpu())
+            self._mu_n_in[name] += int(mu.numel())
+
 
 # --------------------------------------------------------------- statistics
-def _hist_kl(p: torch.Tensor, q: torch.Tensor, eps: float = 1e-10) -> float:
-    p = p / (p.sum() + eps)
-    q = q / (q.sum() + eps)
-    p = p.clamp_min(eps)
-    q = q.clamp_min(eps)
-    return float((p * (p.log() - q.log())).sum().item())
-
-
-def _per_channel_kl(
-    hf: torch.Tensor, hq: torch.Tensor | None, eps: float = 1e-10
-) -> torch.Tensor | None:
-    """Per-row KL(P||Q) for a [C, B] histogram pair. Returns [C] tensor."""
-    if hq is None:
-        return None
-    hf = hf.to(torch.float64)
-    hq = hq.to(torch.float64)
-    row_sum_f = hf.sum(dim=1, keepdim=True).clamp_min(eps)
-    row_sum_q = hq.sum(dim=1, keepdim=True).clamp_min(eps)
-    p = (hf / row_sum_f).clamp_min(eps)
-    q = (hq / row_sum_q).clamp_min(eps)
-    kl = (p * (p.log() - q.log())).sum(dim=1)
-    # zero out channels with no support in either pass
-    valid = (row_sum_f.squeeze(1) > eps) & (row_sum_q.squeeze(1) > eps)
-    kl = torch.where(valid, kl, torch.zeros_like(kl))
-    return kl
-
-
 def _kurtosis_from_moments(
     s1: torch.Tensor,
     s2: torch.Tensor,

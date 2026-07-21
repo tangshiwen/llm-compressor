@@ -82,23 +82,5 @@ class MetricSink:
         except Exception as e:  # pragma: no cover
             logger.warning(f"MetricSink: wandb table log failed: {e}")
 
-        # top-K channel details as a wandb table (if present)
-        if any("top_k_channels" in row for row in results.values()):
-            try:
-                import wandb
-
-                table = wandb.Table(columns=["layer", "rank", "channel", "kl"])
-                for name, row in results.items():
-                    for rank, entry in enumerate(row.get("top_k_channels", []) or []):
-                        table.add_data(
-                            name,
-                            rank,
-                            int(entry.get("channel", -1)),
-                            float(entry.get("kl", 0.0)),
-                        )
-                self._wandb.log({f"{ns}/top_k_channels": table})
-            except Exception as e:  # pragma: no cover
-                logger.warning(f"MetricSink: wandb top-K table log failed: {e}")
-
     def close(self) -> None:  # kept for API compatibility with prior versions
         return

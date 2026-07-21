@@ -18,12 +18,12 @@ For every targeted ``torch.nn.Linear``:
 - ``weight_mse`` (and normalized ``weight_rel_mse``): mean-squared error
   between the original and the (fake-)quantized weight tensor.
 
-For **activation KL** between the FP baseline and the fully-quantized (W+A)
-deployment path, use :class:`ActivationKLProbe` around the ``oneshot`` call
-instead — activation KL cannot be measured accurately from inside the
-calibration lifecycle because compression is progressive (by the time
-subgraph K runs its FP pass, subgraphs 0..K-1 already carry fake-quant
-weights in-place).
+For **activation** metrics (paired FP-vs-quant cosine / NMSE / kurtosis /
+channel-scale kurtosis), use :class:`ActivationProbe` around the
+``oneshot`` call instead — those metrics cannot be measured accurately
+from inside the calibration lifecycle because compression is progressive
+(by the time subgraph K runs its FP pass, subgraphs 0..K-1 already carry
+fake-quant weights in-place).
 
 Placement in the recipe: **after** the primary quantization modifier
 (``QuantizationModifier``, ``GPTQModifier``, ``AWQModifier``, ...). Modifier
@@ -61,7 +61,7 @@ from pydantic import Field, PrivateAttr
 from llmcompressor.core import Event, State
 from llmcompressor.modifiers import Modifier
 
-from ._plots import plot_diagnostics
+from ._plots import downsample_maxabs_2d, plot_diagnostics
 from ._sinks import MetricSink
 
 __all__ = ["WeightMetricsModifier"]
@@ -106,11 +106,14 @@ class WeightMetricsModifier(Modifier):
     log_metrics: bool = True
     wandb_run: Any = None
     quant_granularity: Literal["per_channel", "per_tensor"] = "per_channel"
+    save_tensors: bool = True
+    tensor_max_dim: int = 128
 
     # --- runtime state (private, not part of pydantic schema) --------------
     _module_names: dict[torch.nn.Module, str] = PrivateAttr(default_factory=dict)
     _handles: list = PrivateAttr(default_factory=list)
     _weight_orig: dict[str, torch.Tensor] = PrivateAttr(default_factory=dict)
+    _weight_snapshots: dict[str, torch.Tensor] = PrivateAttr(default_factory=dict)
     _results: dict[str, dict[str, float]] = PrivateAttr(
         default_factory=lambda: defaultdict(dict)
     )
@@ -175,20 +178,36 @@ class WeightMetricsModifier(Modifier):
                 continue
 
             with align_module_device(module):
-                w_q = fake_quantize(
-                    module.weight.detach(),
-                    weight_scale,
-                    getattr(module, "weight_zero_point", None),
-                    qargs,
-                    g_idx=getattr(module, "weight_g_idx", None),
-                    global_scale=getattr(module, "weight_global_scale", None),
-                ).to(torch.float32).cpu()
+                w_q = (
+                    fake_quantize(
+                        module.weight.detach(),
+                        weight_scale,
+                        getattr(module, "weight_zero_point", None),
+                        qargs,
+                        g_idx=getattr(module, "weight_g_idx", None),
+                        global_scale=getattr(module, "weight_global_scale", None),
+                    )
+                    .to(torch.float32)
+                    .cpu()
+                )
 
             mse = F.mse_loss(w_q, w_orig).item()
             self._results[name]["weight_mse"] = mse
             self._results[name]["weight_rel_mse"] = mse / (
                 w_orig.pow(2).mean().item() + 1e-12
             )
+            # Downsampled FP weight snapshot for the 3D value-surface
+            # plot. Kept here (not in the snapshot hook) so we only pay
+            # the downsample cost for modules that made it through
+            # quantization.
+            if self.save_tensors:
+                self._weight_snapshots[name] = (
+                    downsample_maxabs_2d(
+                        w_orig, self.tensor_max_dim, self.tensor_max_dim
+                    )
+                    .to(torch.float16)
+                    .contiguous()
+                )
             # mark as done so hook stops snapshotting
             self._snapshotted.discard(name)
             self._snapshotted.add(f"__done__/{name}")
@@ -217,10 +236,23 @@ class WeightMetricsModifier(Modifier):
                     f"{self.output_json}"
                 )
 
+            # Persist downsampled FP weight snapshots as a sidecar so the
+            # 3D value-surface plot can pick them up on the next
+            # ``plot_diagnostics`` pass (typically ActivationProbe.dump()).
+            tensor_pt_path: str | None = None
+            if self.save_tensors and self._weight_snapshots:
+                tensor_pt_path = os.path.join(parent, "weight_tensors.pt")
+                torch.save(dict(self._weight_snapshots), tensor_pt_path)
+                logger.info(
+                    f"WeightMetricsModifier: wrote {len(self._weight_snapshots)} "
+                    f"tensor snapshots -> {tensor_pt_path}"
+                )
+
             if self.plot:
                 plot_diagnostics(
                     out_dir=os.path.join(parent, "plots") if parent else "plots",
                     weight_metrics=dict(self._results),
+                    companion_weight_tensors=tensor_pt_path,
                 )
 
         if self.wandb_run is not None:
@@ -233,6 +265,7 @@ class WeightMetricsModifier(Modifier):
             h.remove()
         self._handles.clear()
         self._weight_orig.clear()
+        self._weight_snapshots.clear()
         return True
 
     # ------------------------------------------------------------- internals

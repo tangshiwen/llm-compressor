@@ -1,4 +1,4 @@
 from .metrics import WeightMetricsModifier
-from .probe import ActivationKLProbe
+from .probe import ActivationProbe
 
-__all__ = ["WeightMetricsModifier", "ActivationKLProbe"]
+__all__ = ["WeightMetricsModifier", "ActivationProbe"]
